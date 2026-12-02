@@ -661,12 +661,6 @@ generate_env_file() {
     local minio_api_port=$(jq -r ".minio.apiPort // $DEFAULT_MINIO_API_PORT" "$CONFIG_FILE")
     local redis_password=$(jq -r '.redis.password // ""' "$CONFIG_FILE")
     local timezone=$(jq -r '.app.timezone // "Asia/Shanghai"' "$CONFIG_FILE")
-    local backend_version frontend_version browser_version douyin_resolver_version
-    backend_version="$(resolve_backend_version)" || return 1
-    frontend_version="$(resolve_frontend_version)" || return 1
-    browser_version="$(resolve_browser_version)" || return 1
-    douyin_resolver_version="$(resolve_douyin_resolver_version)" || return 1
-
     if [ -z "$app_keys" ] || [ -z "$db_password" ] || [ -z "$s3_secret_key" ]; then
         log_error "Invalid config: missing app.keys, database.password, or s3.secretKey"
         exit 1
@@ -731,11 +725,19 @@ MINIO_API_PORT=${minio_api_port}
 CONFIG_DIR=${CONFIG_DIR}
 EOF
 
-    printf 'BACKEND_VERSION=%s\nFRONTEND_VERSION=%s\nBROWSER_VERSION=%s\nDOUYIN_RESOLVER_VERSION=%s\n' \
-        "$backend_version" \
-        "$frontend_version" \
-        "$browser_version" \
-        "$douyin_resolver_version" >> "$ENV_FILE"
+    # Only persist durable pins, never a candidate passed to this process.
+    # A fresh infra-only installation does not yet have application versions.
+    local service version
+    for service in backend frontend browser douyin-resolver; do
+        if version="$(resolve_service_version "$service" || resolve_pinned_release_version)"; then
+            case "$service" in
+                backend) printf 'BACKEND_VERSION=%s\n' "$version" ;;
+                frontend) printf 'FRONTEND_VERSION=%s\n' "$version" ;;
+                browser) printf 'BROWSER_VERSION=%s\n' "$version" ;;
+                douyin-resolver) printf 'DOUYIN_RESOLVER_VERSION=%s\n' "$version" ;;
+            esac >> "$ENV_FILE"
+        fi
+    done
 
     chmod 600 "$ENV_FILE"
 }
