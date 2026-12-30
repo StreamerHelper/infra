@@ -30,10 +30,15 @@ RUN npm prune --omit=dev
 # Production stage
 FROM node:20-alpine
 
-# Install FFmpeg for video processing and netcat for health checks.
+# Install FFmpeg, Chinese CJK fonts for subtitle/cover burn-in, and netcat for health checks.
 RUN apk add --no-cache \
     ffmpeg \
-    netcat-openbsd
+    fontconfig \
+    font-noto-cjk \
+    netcat-openbsd \
+    && fc-cache -f
+
+LABEL io.streamerhelper.supports-app-role="true"
 
 WORKDIR /app
 
@@ -47,7 +52,7 @@ COPY --from=builder /app/bootstrap.js ./
 COPY --from=builder /app/docker-entrypoint.sh ./
 
 # Create required directories
-RUN mkdir -p logs temp config && chmod +x docker-entrypoint.sh
+RUN mkdir -p logs temp config state && chmod +x docker-entrypoint.sh
 
 ENV APP_PORT=7001
 

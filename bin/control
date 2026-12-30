@@ -346,6 +346,81 @@ resolve_douyin_resolver_image() {
         "$version"
 }
 
+supports_media_worker_role() {
+    local backend_image
+    backend_image="$(resolve_backend_image 2>/dev/null)" || return 1
+    local label
+    label="$(docker image inspect "$backend_image" --format '{{ index .Config.Labels "io.streamerhelper.supports-app-role" }}' 2>/dev/null || printf '')"
+    [ "$label" = "true" ]
+}
+
+should_enable_media_worker() {
+    local enabled="false"
+    if [ -f "$CONFIG_FILE" ] && command -v jq >/dev/null 2>&1; then
+        enabled="$(jq -r 'if .mediaWorker.enabled == true then "true" else "false" end' "$CONFIG_FILE" 2>/dev/null || printf 'false')"
+    fi
+    if [ "$enabled" != "true" ]; then
+        return 1
+    fi
+    supports_media_worker_role
+}
+
+write_nginx_trusted_proto_conf() {
+    local runtime_dir="$CONFIG_DIR/runtime"
+    mkdir -p "$runtime_dir"
+    local trust_proxy="false"
+    if [ -f "$CONFIG_FILE" ] && command -v jq >/dev/null 2>&1; then
+        trust_proxy="$(jq -r 'if (.http.trustProxy == true) then "true" else "false" end' "$CONFIG_FILE" 2>/dev/null || printf 'false')"
+    fi
+    local proto_tmp
+    proto_tmp="$(mktemp "$runtime_dir/.nginx-trusted-proto.XXXXXX")" || return 1
+
+    if [ "$trust_proxy" = "true" ]; then
+        if ! jq -e '(.http.trustedProxyCidrs | type == "array") and ((.http.trustedProxyCidrs | length) > 0)' "$CONFIG_FILE" >/dev/null 2>&1; then
+            rm -f "$proto_tmp"
+            log_error "http.trustProxy=true requires a non-empty http.trustedProxyCidrs array in settings.json."
+            return 1
+        fi
+        local cidr_count=0
+        {
+            echo "# Auto-generated: trust X-Forwarded-Proto ONLY from configured trustedProxyCidrs"
+            echo "geo \$remote_addr \$is_trusted_tls_proxy {"
+            echo "    default 0;"
+            while IFS= read -r cidr; do
+                [ -n "$cidr" ] || continue
+                if [[ ! "$cidr" =~ ^[0-9A-Fa-f.:/]+$ ]]; then
+                    rm -f "$proto_tmp"
+                    log_error "Invalid CIDR entry in http.trustedProxyCidrs: '$cidr'"
+                    return 1
+                fi
+                echo "    ${cidr} 1;"
+                cidr_count=$((cidr_count + 1))
+            done < <(jq -r '.http.trustedProxyCidrs[]' "$CONFIG_FILE" 2>/dev/null)
+            echo "}"
+            echo "map \"\$is_trusted_tls_proxy:\$http_x_forwarded_proto\" \$forwarded_proto {"
+            echo "    \"1:https\" \"https\";"
+            echo "    \"1:http\" \"http\";"
+            echo "    default \$scheme;"
+            echo "}"
+        } > "$proto_tmp"
+        if [ "$cidr_count" -eq 0 ]; then
+            rm -f "$proto_tmp"
+            log_error "http.trustProxy=true requires at least one valid CIDR in http.trustedProxyCidrs."
+            return 1
+        fi
+    else
+        cat > "$proto_tmp" << 'EOF'
+# Auto-generated: TRUST_PROXY=false (ignore client-supplied X-Forwarded-Proto)
+map $http_x_forwarded_proto $forwarded_proto {
+    default $scheme;
+}
+EOF
+    fi
+
+    chmod 644 "$proto_tmp"
+    mv -f "$proto_tmp" "$runtime_dir/nginx-trusted-proto.conf"
+}
+
 compose_app() {
     local backend_version
     local frontend_version
@@ -356,11 +431,19 @@ compose_app() {
     browser_version="$(resolve_browser_version)" || return 1
     douyin_resolver_version="$(resolve_douyin_resolver_version)" || return 1
 
+    local profile_args=()
+    local media_worker_dedicated="false"
+    if should_enable_media_worker; then
+        profile_args+=(--profile media)
+        media_worker_dedicated="true"
+    fi
+
     BACKEND_VERSION="$backend_version" \
     FRONTEND_VERSION="$frontend_version" \
     BROWSER_VERSION="$browser_version" \
     DOUYIN_RESOLVER_VERSION="$douyin_resolver_version" \
-    docker compose -f "$COMPOSE_APP" --env-file "$ENV_FILE" "$@"
+    MEDIA_WORKER_DEDICATED="$media_worker_dedicated" \
+    docker compose "${profile_args[@]}" -f "$COMPOSE_APP" --env-file "$ENV_FILE" "$@"
 }
 
 compose_app_dev() {
@@ -379,7 +462,7 @@ compose_app_down() {
     FRONTEND_VERSION=unused-for-down \
     BROWSER_VERSION=unused-for-down \
     DOUYIN_RESOLVER_VERSION=unused-for-down \
-    docker compose -f "$COMPOSE_APP" --env-file "$ENV_FILE" down "$@"
+    docker compose --profile media -f "$COMPOSE_APP" --env-file "$ENV_FILE" down "$@"
 }
 
 compose_all() {
@@ -392,11 +475,19 @@ compose_all() {
     browser_version="$(resolve_browser_version)" || return 1
     douyin_resolver_version="$(resolve_douyin_resolver_version)" || return 1
 
+    local profile_args=()
+    local media_worker_dedicated="false"
+    if should_enable_media_worker; then
+        profile_args+=(--profile media)
+        media_worker_dedicated="true"
+    fi
+
     BACKEND_VERSION="$backend_version" \
     FRONTEND_VERSION="$frontend_version" \
     BROWSER_VERSION="$browser_version" \
     DOUYIN_RESOLVER_VERSION="$douyin_resolver_version" \
-    docker compose -f "$COMPOSE_INFRA" -f "$COMPOSE_APP" --env-file "$ENV_FILE" "$@"
+    MEDIA_WORKER_DEDICATED="$media_worker_dedicated" \
+    docker compose "${profile_args[@]}" -f "$COMPOSE_INFRA" -f "$COMPOSE_APP" --env-file "$ENV_FILE" "$@"
 }
 
 is_local_host() {
@@ -661,6 +752,13 @@ generate_env_file() {
     local minio_api_port=$(jq -r ".minio.apiPort // $DEFAULT_MINIO_API_PORT" "$CONFIG_FILE")
     local redis_password=$(jq -r '.redis.password // ""' "$CONFIG_FILE")
     local timezone=$(jq -r '.app.timezone // "Asia/Shanghai"' "$CONFIG_FILE")
+    local trust_proxy=$(jq -r 'if .http.trustProxy == true then "true" else "false" end' "$CONFIG_FILE")
+    local admin_auth_enabled=$(jq -r 'if .security.authEnabled == false then "false" else "true" end' "$CONFIG_FILE")
+    local media_cpus=$(jq -r '.mediaWorker.cpus // "2.0"' "$CONFIG_FILE")
+    local media_mem=$(jq -r '.mediaWorker.memLimit // "2048m"' "$CONFIG_FILE")
+    local media_tmpfs=$(jq -r '.mediaWorker.tmpfsSize // "1024m"' "$CONFIG_FILE")
+    local media_threads=$(jq -r '.mediaWorker.ffmpegThreads // 2' "$CONFIG_FILE")
+    local media_conc=$(jq -r '.mediaWorker.maxConcurrency // 2' "$CONFIG_FILE")
     if [ -z "$app_keys" ] || [ -z "$db_password" ] || [ -z "$s3_secret_key" ]; then
         log_error "Invalid config: missing app.keys, database.password, or s3.secretKey"
         exit 1
@@ -697,13 +795,22 @@ generate_env_file() {
         log_warn "Using browser-facing S3 endpoint ${normalized_s3_public_endpoint} instead of ${s3_public_endpoint}"
     fi
 
-    mkdir -p "$CONFIG_DIR" "$CONFIG_DIR/Logs/backend" "$CONFIG_DIR/Logs/nginx"
+    mkdir -p "$CONFIG_DIR" "$CONFIG_DIR/state" "$CONFIG_DIR/Logs/backend" "$CONFIG_DIR/Logs/media-worker" "$CONFIG_DIR/Logs/nginx"
+    write_nginx_trusted_proto_conf || exit 1
 
     cat > "$ENV_FILE" << EOF
 # Auto-generated from settings.json - DO NOT EDIT DIRECTLY
 TZ=${timezone}
 APP_KEYS=${app_keys}
 APP_PORT=7001
+ADMIN_AUTH_ENABLED=${admin_auth_enabled}
+TRUST_PROXY=${trust_proxy}
+NGINX_TRUSTED_PROTO_CONF=${CONFIG_DIR}/runtime/nginx-trusted-proto.conf
+MEDIA_WORKER_CPUS=${media_cpus}
+MEDIA_WORKER_MEM_LIMIT=${media_mem}
+MEDIA_WORKER_TMPFS_SIZE=${media_tmpfs}
+FFMPEG_THREADS=${media_threads}
+MEDIA_MAX_CONCURRENCY=${media_conc}
 TYPEORM_HOST=${normalized_db_host}
 TYPEORM_PORT=${normalized_db_port}
 TYPEORM_USERNAME=${db_username}

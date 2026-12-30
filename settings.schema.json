@@ -27,7 +27,32 @@
       "type": "object",
       "properties": {
         "port": { "type": "integer", "default": 7080, "description": "HTTP 宿主机暴露端口" },
-        "httpsPort": { "type": "integer", "default": 7443, "description": "HTTPS 宿主机暴露端口" }
+        "httpsPort": { "type": "integer", "default": 7443, "description": "HTTPS 宿主机暴露端口" },
+        "trustProxy": { "type": "boolean", "default": false, "description": "是否位于受信任的 HTTPS 反向代理之后" },
+        "trustedProxyCidrs": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "当 trustProxy=true 时，允许传递 X-Forwarded-Proto 的反向代理 CIDR 列表"
+        }
+      }
+    },
+    "mediaWorker": {
+      "type": "object",
+      "description": "可选的独立媒体渲染 Worker 容器配置（隔离转码与投稿压制负载，避免影响直播录制）",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "cpus": { "type": "string", "default": "2.0" },
+        "memLimit": { "type": "string", "default": "2048m" },
+        "tmpfsSize": { "type": "string", "default": "1024m" },
+        "ffmpegThreads": { "type": "integer", "minimum": 1, "default": 2 },
+        "maxConcurrency": { "type": "integer", "minimum": 1, "default": 2 }
+      }
+    },
+    "security": {
+      "type": "object",
+      "description": "轻量单管理员密码鉴权设置",
+      "properties": {
+        "authEnabled": { "type": "boolean", "default": true }
       }
     },
     "database": {

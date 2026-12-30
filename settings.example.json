@@ -7,7 +7,20 @@
   },
   "http": {
     "port": 7080,
-    "httpsPort": 7443
+    "httpsPort": 7443,
+    "trustProxy": false,
+    "trustedProxyCidrs": []
+  },
+  "mediaWorker": {
+    "enabled": false,
+    "cpus": "2.0",
+    "memLimit": "2048m",
+    "tmpfsSize": "1024m",
+    "ffmpegThreads": 2,
+    "maxConcurrency": 2
+  },
+  "security": {
+    "authEnabled": true
   },
   "database": {
     "host": "postgres",

@@ -1,4 +1,4 @@
-# 应用服务: Browser, Douyin Resolver, Backend, Frontend, Nginx
+# 应用服务: Browser, Douyin Resolver, Backend, Media Worker (optional), Frontend, Nginx
 # 使用: ./bin/control app up
 # 前置条件: infra 服务必须已启动
 
@@ -67,9 +67,17 @@ services:
       TZ: ${TZ:-Asia/Shanghai}
       MIDWAY_LOGGER_WRITEABLE_DIR: /app
       LOG_DIR: /app/logs
-      # App
+      # Role & media worker split
+      APP_ROLE: backend
+      MEDIA_WORKER_DEDICATED: ${MEDIA_WORKER_DEDICATED:-false}
+      FFMPEG_THREADS: ${FFMPEG_THREADS:-2}
+      MEDIA_MAX_CONCURRENCY: ${MEDIA_MAX_CONCURRENCY:-2}
+      # App & lightweight single-admin auth
       APP_PORT: ${APP_PORT:-7001}
       APP_KEYS: ${APP_KEYS:-streamer-helper-secret-key}
+      SECURITY_STATE_DIR: /app/state
+      ADMIN_AUTH_ENABLED: ${ADMIN_AUTH_ENABLED:-true}
+      TRUST_PROXY: ${TRUST_PROXY:-false}
       # Database
       TYPEORM_HOST: ${TYPEORM_HOST:-postgres}
       TYPEORM_PORT: ${TYPEORM_PORT:-5432}
@@ -89,10 +97,12 @@ services:
       S3_BUCKET: ${S3_BUCKET:-streamerhelper-archive}
       # Browser automation
       DOUYIN_BROWSER_ENDPOINT: ${DOUYIN_BROWSER_ENDPOINT:-http://browser:9222}
+      DOUYIN_LOGIN_VISIBLE_WINDOW: ${DOUYIN_LOGIN_VISIBLE_WINDOW:-false}
       # Anonymous Douyin live-room resolver
       DOUYIN_RESOLVER_URL: ${DOUYIN_RESOLVER_URL:-http://douyin-resolver:7100}
     volumes:
       - ${CONFIG_DIR:-~/.streamer-helper}/settings.json:/app/config/settings.json
+      - ${CONFIG_DIR:-~/.streamer-helper}/state:/app/state
       - ${CONFIG_DIR:-~/.streamer-helper}/Logs/backend:/app/logs
       - backend_temp:/app/temp
     healthcheck:
@@ -105,6 +115,61 @@ services:
       - streamer-network
       - browser-network
       - douyin-resolver-network
+
+  # Optional Dedicated Media Worker (isolates heavy FFmpeg merge / subtitle burn-in / transcode from live recording)
+  media-worker:
+    profiles: ["media"]
+    image: ${DOCKER_REGISTRY:-ghcr.io}/${DOCKER_ORG:-streamerhelper}/${IMAGE_PREFIX:-streamerhelper}-backend:${BACKEND_VERSION:?BACKEND_VERSION is required}
+    container_name: streamer-media-worker
+    restart: unless-stopped
+    cpus: ${MEDIA_WORKER_CPUS:-2.0}
+    mem_limit: ${MEDIA_WORKER_MEM_LIMIT:-2048m}
+    environment:
+      NODE_ENV: production
+      NODE_OPTIONS: ${NODE_OPTIONS:---dns-result-order=ipv4first}
+      TZ: ${TZ:-Asia/Shanghai}
+      MIDWAY_LOGGER_WRITEABLE_DIR: /app
+      LOG_DIR: /app/logs
+      APP_ROLE: media-worker
+      SKIP_ENTRYPOINT_MIGRATIONS: "true"
+      APP_PORT: 7011
+      APP_KEYS: ${APP_KEYS:-streamer-helper-secret-key}
+      ADMIN_AUTH_ENABLED: "false"
+      FFMPEG_THREADS: ${FFMPEG_THREADS:-2}
+      MEDIA_MAX_CONCURRENCY: ${MEDIA_MAX_CONCURRENCY:-2}
+      # Database
+      TYPEORM_HOST: ${TYPEORM_HOST:-postgres}
+      TYPEORM_PORT: ${TYPEORM_PORT:-5432}
+      TYPEORM_USERNAME: ${TYPEORM_USERNAME:-postgres}
+      TYPEORM_PASSWORD: ${TYPEORM_PASSWORD:-postgres}
+      TYPEORM_DATABASE: ${TYPEORM_DATABASE:-streamerhelper}
+      # Redis
+      REDIS_HOST: ${REDIS_HOST:-redis}
+      REDIS_PORT: ${REDIS_PORT:-6379}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      # S3/MinIO
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://minio:7090}
+      S3_PUBLIC_ENDPOINT: ${S3_PUBLIC_ENDPOINT:-http://localhost:7090}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin}
+      S3_BUCKET: ${S3_BUCKET:-streamerhelper-archive}
+    depends_on:
+      backend:
+        condition: service_healthy
+    tmpfs:
+      - /app/temp:size=${MEDIA_WORKER_TMPFS_SIZE:-1024m},mode=1777
+    volumes:
+      - ${CONFIG_DIR:-~/.streamer-helper}/settings.json:/app/config/settings.json:ro
+      - ${CONFIG_DIR:-~/.streamer-helper}/Logs/media-worker:/app/logs
+    healthcheck:
+      test: ["CMD", "nc", "-z", "localhost", "7011"]
+      interval: 15s
+      timeout: 10s
+      start_period: 60s
+      retries: 5
+    networks:
+      - streamer-network
 
   # Frontend Application
   frontend:
@@ -135,6 +200,7 @@ services:
       - "${HTTPS_PORT:-7443}:443"
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ${NGINX_TRUSTED_PROTO_CONF:-./nginx/trusted-proto.default.conf}:/etc/nginx/conf.d/trusted-proto.conf:ro
       - ${CONFIG_DIR:-~/.streamer-helper}/Logs/nginx:/var/log/nginx
     healthcheck:
       test: ["CMD-SHELL", "wget -q -T 3 -O /dev/null http://127.0.0.1/health"]
